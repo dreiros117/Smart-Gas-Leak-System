@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import {
-  Activity,
   AlertTriangle,
   Bell,
   CheckCircle2,
@@ -17,55 +16,37 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import './App.css';
+import TelemetryChart from './components/TelemetryChart';
+import {
+  playAlarmPulse,
+  triggerDesktopNotification,
+  unlockAlarmAudio,
+} from './utils/alarmSound';
+import {
+  createDangerLogEntry,
+  getEventKey,
+  loadSavedState,
+  MAX_AUDIT_LOGS,
+  MAX_HISTORY_POINTS,
+  mergeEvents,
+  saveConsoleState,
+} from './utils/storage';
 
 const SERVER_URL =
   import.meta.env.VITE_SERVER_URL || 'https://smart-gas-leak-system.onrender.com';
 
-const STORAGE_KEY = 'gasguard_console_state_v1';
 const WARN_THRESHOLD = 300;
 const DANGER_THRESHOLD = 600;
 const MAX_CHART_PPM = 800;
-const MAX_HISTORY_POINTS = 60;
-const MAX_AUDIT_LOGS = 50;
-
-function loadSavedState() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-function getEventKey(event, fallbackIdx = 0) {
-  if (!event) return `ev-${fallbackIdx}`;
-  if (event.id !== undefined && event.id !== null) return `id-${event.id}`;
-  const state = event.valve_state || event.valveState || '';
-  const trigger = event.trigger_source || event.trigger || '';
-  const ts = event.created_at || event.timestamp || '';
-  const val = event.ppm ?? event.sensor_ppm ?? '';
-  return `${state}|${trigger}|${ts}|${val}`;
-}
-
-function mergeEvents(incoming, existing) {
-  const map = new Map();
-  [...(Array.isArray(incoming) ? incoming : []), ...(Array.isArray(existing) ? existing : [])].forEach(
-    (item, idx) => {
-      if (!item) return;
-      const key = getEventKey(item, idx);
-      if (!map.has(key)) {
-        map.set(key, item);
-      }
-    }
-  );
-  return Array.from(map.values()).slice(0, MAX_AUDIT_LOGS);
-}
+const ESP32_OFFLINE_MS = 8000;
 
 export default function App() {
   const saved = useMemo(() => loadSavedState(), []);
 
   const [connected, setConnected] = useState(false);
+  const [esp32ReportedOnline, setEsp32ReportedOnline] = useState(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [ppm, setPpm] = useState(
     typeof saved?.ppm === 'number' ? saved.ppm : 0
   );
@@ -82,7 +63,6 @@ export default function App() {
   );
   const [pendingCommand, setPendingCommand] = useState(false);
 
-  // Alarm & notification state
   const [alarmMuted, setAlarmMuted] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [alarmAcknowledged, setAlarmAcknowledged] = useState(false);
@@ -90,27 +70,31 @@ export default function App() {
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
 
-  const audioCtxRef = useRef(null);
   const alarmIntervalRef = useRef(null);
   const prevSeverityRef = useRef('SAFE');
 
-  // Persist telemetry, chart points, and audit log across refreshes & tab closes
   useEffect(() => {
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          ppm,
-          valveState,
-          deviceId,
-          lastUpdated: lastUpdated ? lastUpdated.toISOString() : null,
-          history: history.slice(-MAX_HISTORY_POINTS),
-          auditLogs: auditLogs.slice(0, MAX_AUDIT_LOGS),
-        })
-      );
-    } catch {
-      // Ignore storage quota errors
-    }
+    const timer = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const lastSeenMs = lastUpdated ? new Date(lastUpdated).getTime() : 0;
+  const isStale = !lastSeenMs || nowTick - lastSeenMs > ESP32_OFFLINE_MS;
+  const esp32Online =
+    connected &&
+    (typeof esp32ReportedOnline === 'boolean'
+      ? esp32ReportedOnline && !isStale
+      : !isStale);
+
+  useEffect(() => {
+    saveConsoleState({
+      ppm,
+      valveState,
+      deviceId,
+      lastUpdated: lastUpdated ? lastUpdated.toISOString() : null,
+      history,
+      auditLogs,
+    });
   }, [ppm, valveState, deviceId, lastUpdated, history, auditLogs]);
 
   const severity = useMemo(() => {
@@ -120,101 +104,27 @@ export default function App() {
   }, [ppm]);
 
   const unlockAudio = async () => {
-    try {
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContextClass) return;
+    const ok = await unlockAlarmAudio();
+    if (ok) setAudioUnlocked(true);
 
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioContextClass();
-      }
-      if (audioCtxRef.current.state === 'suspended') {
-        await audioCtxRef.current.resume();
-      }
-      setAudioUnlocked(true);
-
-      if (
-        typeof Notification !== 'undefined' &&
-        Notification.permission === 'default'
-      ) {
-        const perm = await Notification.requestPermission();
-        setBrowserNotifPermission(perm);
-      }
-    } catch {
-      // Ignore audio unlock errors if blocked
+    if (
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'default'
+    ) {
+      const perm = await Notification.requestPermission();
+      setBrowserNotifPermission(perm);
     }
   };
 
   useEffect(() => {
-    const onFirstInteract = () => {
-      unlockAudio();
-    };
-    window.addEventListener('pointerdown', onFirstInteract, { once: true });
-    window.addEventListener('keydown', onFirstInteract, { once: true });
+    const onInteract = () => unlockAudio();
+    window.addEventListener('pointerdown', onInteract, { once: true });
+    window.addEventListener('keydown', onInteract, { once: true });
     return () => {
-      window.removeEventListener('pointerdown', onFirstInteract);
-      window.removeEventListener('keydown', onFirstInteract);
+      window.removeEventListener('pointerdown', onInteract);
+      window.removeEventListener('keydown', onInteract);
     };
   }, []);
-
-  const playAlarmPulse = (mode) => {
-    if (alarmMuted) return;
-    const ctx = audioCtxRef.current;
-    if (!ctx || ctx.state !== 'running') return;
-
-    const now = ctx.currentTime;
-
-    if (mode === 'DANGER') {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(740, now);
-      osc.frequency.linearRampToValueAtTime(1180, now + 0.22);
-      osc.frequency.linearRampToValueAtTime(740, now + 0.45);
-
-      gain.gain.setValueAtTime(0.001, now);
-      gain.gain.exponentialRampToValueAtTime(0.24, now + 0.04);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
-
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.5);
-    } else if (mode === 'WARNING') {
-      [0, 0.18].forEach((offset) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(660, now + offset);
-
-        gain.gain.setValueAtTime(0.001, now + offset);
-        gain.gain.exponentialRampToValueAtTime(0.16, now + offset + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.14);
-
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now + offset);
-        osc.stop(now + offset + 0.15);
-      });
-    }
-  };
-
-  const triggerDesktopNotification = (nextSeverity, currentPpm) => {
-    if (typeof Notification === 'undefined') return;
-    if (Notification.permission !== 'granted') return;
-
-    const isLeak = nextSeverity === 'DANGER';
-    new Notification(
-      isLeak
-        ? `GAS LEAK ALARM (${currentPpm} PPM)`
-        : `Gas Warning (${currentPpm} PPM)`,
-      {
-        body: isLeak
-          ? `Critical gas level on ${deviceId}. Emergency shutoff active.`
-          : `Elevated gas concentration detected on ${deviceId}.`,
-        requireInteraction: isLeak,
-      }
-    );
-  };
 
   useEffect(() => {
     const prev = prevSeverityRef.current;
@@ -227,7 +137,13 @@ export default function App() {
         severity === 'DANGER'
       ) {
         setAlarmAcknowledged(false);
-        triggerDesktopNotification(severity, ppm);
+        triggerDesktopNotification(severity, ppm, deviceId);
+
+        if (severity === 'DANGER' && prev !== 'DANGER') {
+          setAuditLogs((existing) =>
+            mergeEvents([createDangerLogEntry(deviceId, ppm)], existing)
+          );
+        }
       }
       prevSeverityRef.current = severity;
     }
@@ -243,10 +159,10 @@ export default function App() {
       !alarmAcknowledged;
 
     if (shouldSoundAlarm) {
-      playAlarmPulse(severity);
+      playAlarmPulse(severity, alarmMuted);
       const intervalMs = severity === 'DANGER' ? 900 : 2400;
       alarmIntervalRef.current = setInterval(() => {
-        playAlarmPulse(severity);
+        playAlarmPulse(severity, alarmMuted);
       }, intervalMs);
     }
 
@@ -275,7 +191,14 @@ export default function App() {
           if (typeof data.ppm === 'number') setPpm(data.ppm);
           if (data.valveState) setValveState(data.valveState);
           if (data.deviceId) setDeviceId(data.deviceId);
-          setLastUpdated(new Date());
+          if (typeof data.esp32Online === 'boolean') {
+            setEsp32ReportedOnline(data.esp32Online);
+          } else if (typeof data.online === 'boolean') {
+            setEsp32ReportedOnline(data.online);
+          }
+          if (data.lastSeen || data.lastUpdated) {
+            setLastUpdated(new Date(data.lastSeen || data.lastUpdated));
+          }
         }
 
         if (logsRes && logsRes.ok) {
@@ -285,7 +208,7 @@ export default function App() {
           }
         }
       } catch {
-        // Persisted localStorage state stays visible if backend is waking up
+        // Keep persisted localStorage state while backend wakes up
       }
     };
 
@@ -298,13 +221,27 @@ export default function App() {
     });
 
     socket.on('connect', () => setConnected(true));
-    socket.on('disconnect', () => setConnected(false));
+    socket.on('disconnect', () => {
+      setConnected(false);
+      setEsp32ReportedOnline(false);
+    });
+
+    socket.on('device_status', (status) => {
+      if (!status) return;
+      if (typeof status.online === 'boolean') {
+        setEsp32ReportedOnline(status.online);
+      }
+      if (status.lastSeen) {
+        setLastUpdated(new Date(status.lastSeen));
+      }
+    });
 
     socket.on('telemetry_update', (payload) => {
       if (!payload) return;
       const nextPpm = Number(payload.ppm ?? 0);
       const now = new Date();
 
+      setEsp32ReportedOnline(true);
       setPpm(nextPpm);
       if (payload.valveState) setValveState(payload.valveState);
       if (payload.deviceId) setDeviceId(payload.deviceId);
@@ -350,18 +287,24 @@ export default function App() {
     };
   }, []);
 
-  const handleValveAction = async (targetState) => {
-    if (severity === 'DANGER' && targetState === 'OPEN') return;
+  const isValveOpen = valveState === 'OPEN';
+
+  const toggleValve = async () => {
+    const nextState = isValveOpen ? 'CLOSED' : 'OPEN';
+    if (severity === 'DANGER' && nextState === 'OPEN') return;
+
     setPendingCommand(true);
+    setValveState(nextState);
 
     try {
       const res = await fetch(`${SERVER_URL}/api/valve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          valveState: targetState,
-          trigger: 'MANUAL_WEB',
+          valveState: nextState,
+          trigger: 'MANUAL_WEB_TOGGLE',
           ppm,
+          deviceId,
         }),
       });
 
@@ -373,7 +316,7 @@ export default function App() {
         }
       }
     } finally {
-      setTimeout(() => setPendingCommand(false), 350);
+      setTimeout(() => setPendingCommand(false), 300);
     }
   };
 
@@ -381,7 +324,8 @@ export default function App() {
     SAFE: {
       accentText: 'text-emerald-400',
       badgeBg: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30',
-      cardBorder: 'border-emerald-500/25',
+      cardClass: 'panel-card--safe',
+      glowClass: '',
       barColor: 'bg-emerald-400',
       stroke: '#34d399',
       fillStart: 'rgba(52, 211, 153, 0.24)',
@@ -392,7 +336,8 @@ export default function App() {
     WARNING: {
       accentText: 'text-amber-400',
       badgeBg: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
-      cardBorder: 'border-amber-500/45',
+      cardClass: 'panel-card--warning',
+      glowClass: 'console-glow--warning',
       barColor: 'bg-amber-400',
       stroke: '#fbbf24',
       fillStart: 'rgba(251, 191, 36, 0.26)',
@@ -403,7 +348,8 @@ export default function App() {
     DANGER: {
       accentText: 'text-rose-400',
       badgeBg: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
-      cardBorder: 'border-rose-500/55',
+      cardClass: 'panel-card--danger',
+      glowClass: 'console-glow--danger',
       barColor: 'bg-rose-500',
       stroke: '#fb7185',
       fillStart: 'rgba(251, 113, 133, 0.28)',
@@ -414,62 +360,20 @@ export default function App() {
   }[severity];
 
   const StatusIcon = theme.Icon;
-  const isValveOpen = valveState === 'OPEN';
   const progressPct = Math.min(100, Math.max(2, (ppm / MAX_CHART_PPM) * 100));
-
-  const chartGeometry = useMemo(() => {
-    const width = 640;
-    const height = 210;
-    const padX = 12;
-    const padY = 16;
-    const innerW = width - padX * 2;
-    const innerH = height - padY * 2;
-
-    const pointsData = history.length > 0 ? history : [{ ppm }];
-    const count = pointsData.length;
-
-    const coords = pointsData.map((pt, idx) => {
-      const clamped = Math.min(MAX_CHART_PPM, Math.max(0, pt.ppm));
-      const x =
-        count === 1 ? padX + innerW : padX + (idx / (count - 1)) * innerW;
-      const y = padY + innerH - (clamped / MAX_CHART_PPM) * innerH;
-      return { x, y };
-    });
-
-    const linePath = coords
-      .map(
-        (c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`
-      )
-      .join(' ');
-
-    const first = coords[0];
-    const last = coords[coords.length - 1];
-    const areaPath =
-      coords.length > 1
-        ? `${linePath} L ${last.x.toFixed(1)} ${(padY + innerH).toFixed(
-            1
-          )} L ${first.x.toFixed(1)} ${(padY + innerH).toFixed(1)} Z`
-        : '';
-
-    const warnY = padY + innerH - (WARN_THRESHOLD / MAX_CHART_PPM) * innerH;
-    const dangerY = padY + innerH - (DANGER_THRESHOLD / MAX_CHART_PPM) * innerH;
-
-    return { width, height, linePath, areaPath, last, warnY, dangerY };
-  }, [history, ppm]);
 
   return (
     <div
       onClick={unlockAudio}
-      className="min-h-screen bg-[#070b14] text-slate-100 antialiased selection:bg-emerald-500/30"
+      className="console-shell antialiased selection:bg-emerald-500/30"
     >
-      {/* Active Warning / Leak Alarm Banner */}
       {(severity === 'WARNING' || severity === 'DANGER') && (
         <div
           role="alert"
-          className={`sticky top-0 z-40 border-b px-6 py-3 backdrop-blur-md ${
+          className={`alarm-banner ${
             severity === 'DANGER'
-              ? 'animate-pulse border-rose-500/60 bg-rose-950/90 text-rose-100'
-              : 'border-amber-500/50 bg-amber-950/85 text-amber-100'
+              ? 'alarm-banner--danger'
+              : 'alarm-banner--warning'
           }`}
         >
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
@@ -521,20 +425,10 @@ export default function App() {
         </div>
       )}
 
-      {/* Top Ambient Glow */}
-      <div
-        className={`pointer-events-none fixed inset-x-0 top-0 h-44 bg-gradient-to-b ${
-          severity === 'DANGER'
-            ? 'from-rose-950/35'
-            : severity === 'WARNING'
-            ? 'from-amber-950/25'
-            : 'from-emerald-950/25'
-        } to-transparent`}
-      />
+      <div className={`console-glow ${theme.glowClass}`} />
 
-      {/* Top Navigation / Telemetry Header */}
-      <header className="relative border-b border-slate-800/80 bg-[#0a101d]/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-4">
+      <header className="console-header">
+        <div className="console-header-inner">
           <div className="flex items-center gap-3.5">
             <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-[#0b1324] shadow-inner">
               <svg
@@ -572,7 +466,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Right Status & Alarm Controls */}
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
@@ -621,24 +514,24 @@ export default function App() {
 
             <div
               className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium ${
-                connected
+                esp32Online
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                   : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
               }`}
             >
-              {connected ? (
+              {esp32Online ? (
                 <>
                   <span className="relative flex h-2 w-2">
                     <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
                     <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
                   </span>
                   <Wifi className="h-3.5 w-3.5" />
-                  <span>Telemetry Stream Online</span>
+                  <span>ESP32 Online</span>
                 </>
               ) : (
                 <>
                   <WifiOff className="h-3.5 w-3.5" />
-                  <span>Reconnecting...</span>
+                  <span>ESP32 Offline</span>
                 </>
               )}
             </div>
@@ -646,15 +539,10 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Dashboard Grid */}
-      <main className="relative mx-auto max-w-7xl px-6 py-7">
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Left Column */}
-          <div className="flex flex-col gap-6 lg:col-span-5">
-            {/* Gas Concentration Card */}
-            <section
-              className={`rounded-2xl border ${theme.cardBorder} bg-[#0d1424]/95 p-6 shadow-xl shadow-black/30`}
-            >
+      <main className="console-container">
+        <div className="console-grid">
+          <div className="console-col-stack console-col-left">
+            <section className={`panel-card ${theme.cardClass}`}>
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-widest text-slate-400">
                   LPG / Methane Concentration (MQ-2)
@@ -663,11 +551,7 @@ export default function App() {
               </div>
 
               <div className="mt-4 flex items-baseline gap-2.5">
-                <span
-                  className={`font-mono text-6xl font-bold tracking-tight tabular-nums ${theme.accentText}`}
-                >
-                  {ppm}
-                </span>
+                <span className={`ppm-value ${theme.accentText}`}>{ppm}</span>
                 <span className="text-sm font-semibold tracking-wider text-slate-400">
                   PPM
                 </span>
@@ -679,16 +563,17 @@ export default function App() {
                 {theme.label}
               </p>
 
-              {/* Threshold Scale Bar */}
               <div className="mt-7">
                 <div className="mb-2 flex justify-between font-mono text-[11px] text-slate-400">
                   <span>0 PPM</span>
-                  <span className="text-amber-400/90">Warn: {WARN_THRESHOLD}</span>
+                  <span className="text-amber-400/90">
+                    Warn: {WARN_THRESHOLD}
+                  </span>
                   <span className="text-rose-400/90">
                     Danger: {DANGER_THRESHOLD}
                   </span>
                 </div>
-                <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-800/90">
+                <div className="threshold-track">
                   <div
                     className="absolute inset-y-0 z-10 w-0.5 bg-amber-400/60"
                     style={{
@@ -702,22 +587,23 @@ export default function App() {
                     }}
                   />
                   <div
-                    className={`h-full rounded-full transition-all duration-500 ${theme.barColor}`}
+                    className={`threshold-fill ${theme.barColor}`}
                     style={{ width: `${progressPct}%` }}
                   />
                 </div>
               </div>
             </section>
 
-            {/* Solenoid Gas Valve Actuator Card */}
-            <section className="rounded-2xl border border-slate-800/90 bg-[#0d1424]/95 p-6 shadow-xl shadow-black/30">
+            <section className="panel-card">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h2 className="text-base font-semibold text-white">
                     Solenoid Gas Valve Actuator
                   </h2>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    Normally-Closed (NC) Fail-Safe Relay Interlock
+                    {esp32Online
+                      ? `Connected to ${deviceId} • Normally-Closed (NC) Relay`
+                      : `${deviceId} is offline — commands stay queued on server`}
                   </p>
                 </div>
 
@@ -742,27 +628,28 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="mt-6">
                 <button
                   type="button"
                   disabled={
-                    pendingCommand || isValveOpen || severity === 'DANGER'
+                    pendingCommand || (severity === 'DANGER' && !isValveOpen)
                   }
-                  onClick={() => handleValveAction('OPEN')}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-500/15 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none"
+                  onClick={toggleValve}
+                  className={`valve-btn ${
+                    isValveOpen ? 'valve-btn--shutoff' : 'valve-btn--open'
+                  }`}
                 >
-                  <Power className="h-4 w-4" />
-                  Energize (Open Line)
-                </button>
-
-                <button
-                  type="button"
-                  disabled={pendingCommand || !isValveOpen}
-                  onClick={() => handleValveAction('CLOSED')}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-rose-600/20 transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none"
-                >
-                  <Lock className="h-4 w-4" />
-                  Emergency Shutoff
+                  {isValveOpen ? (
+                    <>
+                      <Lock className="h-4 w-4" />
+                      <span>Emergency Shutoff (Close Valve)</span>
+                    </>
+                  ) : (
+                    <>
+                      <Power className="h-4 w-4" />
+                      <span>Re-Energize Line (Open Valve)</span>
+                    </>
+                  )}
                 </button>
               </div>
 
@@ -770,152 +657,26 @@ export default function App() {
                 <div className="mt-4 flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
                   <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
                   <span>
-                    Safety interlock active: line cannot be energized while gas
-                    exceeds {DANGER_THRESHOLD} PPM.
+                    Safety interlock active: cannot re-open valve while gas is at
+                    or above {DANGER_THRESHOLD} PPM.
                   </span>
                 </div>
               )}
             </section>
           </div>
 
-          {/* Right Column */}
-          <div className="flex flex-col gap-6 lg:col-span-7">
-            {/* Real-Time Sensor Telemetry Chart */}
-            <section className="rounded-2xl border border-slate-800/90 bg-[#0d1424]/95 p-6 shadow-xl shadow-black/30">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Activity className="h-4 w-4 text-emerald-400" />
-                    <h2 className="text-base font-semibold text-white">
-                      Real-Time MQ-2 Telemetry
-                    </h2>
-                  </div>
-                  <p className="mt-0.5 text-xs text-slate-400">
-                    Live rolling concentration window (Parts Per Million)
-                  </p>
-                </div>
+          <div className="console-col-stack console-col-right">
+            <TelemetryChart
+              history={history}
+              ppm={ppm}
+              lastUpdated={lastUpdated}
+              theme={theme}
+              warnThreshold={WARN_THRESHOLD}
+              dangerThreshold={DANGER_THRESHOLD}
+              maxChartPpm={MAX_CHART_PPM}
+            />
 
-                <span className="rounded-md border border-slate-800 bg-slate-900/80 px-2.5 py-1 font-mono text-xs text-slate-300">
-                  {lastUpdated
-                    ? `Updated ${lastUpdated.toLocaleTimeString()}`
-                    : 'Awaiting packet...'}
-                </span>
-              </div>
-
-              <div className="mt-5 rounded-xl border border-slate-800/80 bg-[#080d18] p-4">
-                <div className="relative">
-                  <svg
-                    viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
-                    className="h-52 w-full overflow-visible"
-                  >
-                    <defs>
-                      <linearGradient
-                        id="ppmAreaGrad"
-                        x1="0"
-                        y1="0"
-                        x2="0"
-                        y2="1"
-                      >
-                        <stop offset="0%" stopColor={theme.fillStart} />
-                        <stop offset="100%" stopColor={theme.fillEnd} />
-                      </linearGradient>
-                    </defs>
-
-                    {[0.25, 0.5, 0.75, 1].map((ratio) => {
-                      const y = 16 + (chartGeometry.height - 32) * ratio;
-                      return (
-                        <line
-                          key={ratio}
-                          x1="12"
-                          x2={chartGeometry.width - 12}
-                          y1={y}
-                          y2={y}
-                          stroke="#1e293b"
-                          strokeWidth="1"
-                        />
-                      );
-                    })}
-
-                    <line
-                      x1="12"
-                      x2={chartGeometry.width - 12}
-                      y1={chartGeometry.dangerY}
-                      y2={chartGeometry.dangerY}
-                      stroke="#fb7185"
-                      strokeOpacity="0.45"
-                      strokeWidth="1.2"
-                      strokeDasharray="4 4"
-                    />
-                    <text
-                      x={chartGeometry.width - 16}
-                      y={chartGeometry.dangerY - 5}
-                      textAnchor="end"
-                      className="fill-rose-400/75 font-mono text-[10px]"
-                    >
-                      DANGER ({DANGER_THRESHOLD} PPM)
-                    </text>
-
-                    <line
-                      x1="12"
-                      x2={chartGeometry.width - 12}
-                      y1={chartGeometry.warnY}
-                      y2={chartGeometry.warnY}
-                      stroke="#fbbf24"
-                      strokeOpacity="0.45"
-                      strokeWidth="1.2"
-                      strokeDasharray="4 4"
-                    />
-                    <text
-                      x={chartGeometry.width - 16}
-                      y={chartGeometry.warnY - 5}
-                      textAnchor="end"
-                      className="fill-amber-400/75 font-mono text-[10px]"
-                    >
-                      WARN ({WARN_THRESHOLD} PPM)
-                    </text>
-
-                    {chartGeometry.areaPath && (
-                      <path
-                        d={chartGeometry.areaPath}
-                        fill="url(#ppmAreaGrad)"
-                      />
-                    )}
-
-                    {chartGeometry.linePath && (
-                      <path
-                        d={chartGeometry.linePath}
-                        fill="none"
-                        stroke={theme.stroke}
-                        strokeWidth="2.75"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    )}
-
-                    {chartGeometry.last && (
-                      <>
-                        <circle
-                          cx={chartGeometry.last.x}
-                          cy={chartGeometry.last.y}
-                          r="7"
-                          fill={theme.stroke}
-                          fillOpacity="0.22"
-                        />
-                        <circle
-                          cx={chartGeometry.last.x}
-                          cy={chartGeometry.last.y}
-                          r="3.8"
-                          fill={theme.stroke}
-                        />
-                      </>
-                    )}
-                  </svg>
-                </div>
-              </div>
-            </section>
-
-            {/* Preventive Shutoff & Valve Audit Log */}
-            <section className="flex-1 rounded-2xl border border-slate-800/90 bg-[#0d1424]/95 p-6 shadow-xl shadow-black/30">
+            <section className="panel-card flex-1">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <History className="h-4 w-4 text-slate-400" />
@@ -929,19 +690,19 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="mt-4 max-h-60 space-y-2.5 overflow-y-auto pr-1">
+              <div className="audit-scroll">
                 {auditLogs.length === 0 ? (
                   <div className="flex items-center gap-3 rounded-xl border border-slate-800/80 bg-[#080d18] px-4 py-4 text-xs text-slate-400">
                     <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                    <span>
-                      System armed and monitoring. 
-                    </span>
+                    <span>System armed and monitoring.</span>
                   </div>
                 ) : (
                   auditLogs.map((item, idx) => {
                     const state =
                       item.valve_state || item.valveState || 'CLOSED';
                     const isOpenEvent = state === 'OPEN';
+                    const isDangerEvent =
+                      state === 'DANGER' || state === 'ALARM';
                     const trigger =
                       item.trigger_source || item.trigger || 'SYSTEM';
                     const recordedPpm = item.ppm ?? item.sensor_ppm ?? ppm;
@@ -956,12 +717,16 @@ export default function App() {
                     return (
                       <div
                         key={getEventKey(item, idx)}
-                        className="flex items-center justify-between gap-4 rounded-xl border border-slate-800/80 bg-[#080d18] px-4 py-3"
+                        className={`audit-item ${
+                          isDangerEvent ? 'audit-item--danger' : ''
+                        }`}
                       >
                         <div className="flex items-center gap-3.5">
                           <span
                             className={`rounded-md border px-2 py-1 font-mono text-[11px] font-bold tracking-wider ${
-                              isOpenEvent
+                              isDangerEvent
+                                ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
+                                : isOpenEvent
                                 ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                                 : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
                             }`}
@@ -980,7 +745,9 @@ export default function App() {
 
                         <span className="shrink-0 font-mono text-xs text-slate-400">
                           {timestamp
-                            ? new Date(timestamp).toLocaleTimeString([], {
+                            ? new Date(timestamp).toLocaleString([], {
+                                month: 'short',
+                                day: 'numeric',
                                 hour: '2-digit',
                                 minute: '2-digit',
                                 second: '2-digit',
