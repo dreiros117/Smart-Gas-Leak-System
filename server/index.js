@@ -42,6 +42,20 @@ function evaluateStatus(ppm) {
   return 'SAFE';
 }
 
+function buildValveEvent({ action, triggerSource, ppm, notes, id = Date.now() }) {
+  return {
+    id,
+    valve_state: action,
+    valveState: action,
+    trigger_source: triggerSource,
+    trigger: triggerSource,
+    ppm,
+    description: notes,
+    message: notes,
+    created_at: new Date().toISOString()
+  };
+}
+
 // Endpoint for ESP32 to push MQ2/MQ5 telemetry
 app.post('/api/telemetry', async (req, res) => {
   const { deviceId = 'ESP32_KITCHEN_01', ppm, valveState } = req.body;
@@ -84,9 +98,20 @@ app.post('/api/telemetry', async (req, res) => {
       [deviceId, ppm, status, currentValve]
     );
     if (autoTriggered) {
-      await db.query(
+      const notes = 'Automatic shutoff triggered by danger threshold';
+      const [result] = await db.query(
         'INSERT INTO valve_events (device_id, action, trigger_source, ppm_at_event, notes) VALUES (?, ?, ?, ?, ?)',
-        [deviceId, 'CLOSED', 'AUTO_FAILSAFE', ppm, 'Automatic shutoff triggered by danger threshold']
+        [deviceId, 'CLOSED', 'AUTO_FAILSAFE', ppm, notes]
+      );
+      io.emit(
+        'valve_event',
+        buildValveEvent({
+          id: result.insertId || Date.now(),
+          action: 'CLOSED',
+          triggerSource: 'AUTO_FAILSAFE',
+          ppm,
+          notes
+        })
       );
     }
   } catch (err) {
@@ -102,34 +127,50 @@ app.post('/api/telemetry', async (req, res) => {
 
 // Manual Solenoid Valve Control from React Dashboard
 app.post('/api/valve', async (req, res) => {
-  const { action, notes = 'Manual dashboard toggle' } = req.body;
-  if (!['OPEN', 'CLOSED'].includes(action)) {
+  const requestedAction = req.body.action || req.body.valveState;
+  const notes = req.body.notes || 'Manual dashboard toggle';
+
+  if (!['OPEN', 'CLOSED'].includes(requestedAction)) {
     return res.status(400).json({ error: 'Action must be OPEN or CLOSED' });
   }
 
   // Safety lock: prevent opening valve if gas levels are currently in DANGER
-  if (action === 'OPEN' && systemState.status === 'DANGER') {
+  if (requestedAction === 'OPEN' && systemState.status === 'DANGER') {
     return res.status(409).json({
       error: 'Cannot open solenoid valve while gas concentration is in DANGER zone.'
     });
   }
 
-  systemState.valveState = action;
+  systemState.valveState = requestedAction;
   systemState.lastUpdated = new Date().toISOString();
 
-  io.emit('telemetry_update', systemState);
-  io.emit('valve_command', { valveState: action, trigger: 'MANUAL_WEB' });
+  const eventObj = buildValveEvent({
+    action: requestedAction,
+    triggerSource: 'MANUAL_WEB',
+    ppm: systemState.ppm,
+    notes
+  });
 
   try {
-    await db.query(
+    const [result] = await db.query(
       'INSERT INTO valve_events (device_id, action, trigger_source, ppm_at_event, notes) VALUES (?, ?, ?, ?, ?)',
-      [systemState.deviceId, action, 'MANUAL_WEB', systemState.ppm, notes]
+      [systemState.deviceId, requestedAction, 'MANUAL_WEB', systemState.ppm, notes]
     );
+    if (result.insertId) eventObj.id = result.insertId;
   } catch (err) {
     console.warn('MySQL event log skipped:', err.message);
   }
 
-  res.json({ ok: true, state: systemState });
+  io.emit('telemetry_update', systemState);
+  io.emit('valve_command', { valveState: requestedAction, trigger: 'MANUAL_WEB' });
+  io.emit('valve_update', { valveState: requestedAction, event: eventObj });
+
+  res.json({
+    ok: true,
+    valveState: requestedAction,
+    state: systemState,
+    event: eventObj
+  });
 });
 
 // Update Threshold Settings

@@ -62,6 +62,7 @@ export default function App() {
     Array.isArray(saved?.auditLogs) ? saved.auditLogs.slice(0, MAX_AUDIT_LOGS) : []
   );
   const [pendingCommand, setPendingCommand] = useState(false);
+  const [commandError, setCommandError] = useState('');
 
   const [alarmMuted, setAlarmMuted] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
@@ -181,7 +182,7 @@ export default function App() {
       try {
         const [statusRes, logsRes] = await Promise.all([
           fetch(`${SERVER_URL}/api/status`).catch(() => null),
-          fetch(`${SERVER_URL}/api/events`).catch(() => null),
+          fetch(`${SERVER_URL}/api/logs`).catch(() => null),
         ]);
 
         if (!isMounted) return;
@@ -193,8 +194,8 @@ export default function App() {
           if (data.deviceId) setDeviceId(data.deviceId);
           if (typeof data.esp32Online === 'boolean') {
             setEsp32ReportedOnline(data.esp32Online);
-          } else if (typeof data.online === 'boolean') {
-            setEsp32ReportedOnline(data.online);
+          } else if (typeof data.espConnected === 'boolean') {
+            setEsp32ReportedOnline(data.espConnected);
           }
           if (data.lastSeen || data.lastUpdated) {
             setLastUpdated(new Date(data.lastSeen || data.lastUpdated));
@@ -202,7 +203,10 @@ export default function App() {
         }
 
         if (logsRes && logsRes.ok) {
-          const events = await logsRes.json();
+          const logsPayload = await logsRes.json();
+          const events = Array.isArray(logsPayload)
+            ? logsPayload
+            : logsPayload?.events;
           if (Array.isArray(events)) {
             setAuditLogs((prev) => mergeEvents(events, prev));
           }
@@ -270,15 +274,17 @@ export default function App() {
         setAuditLogs((prev) => mergeEvents([payload.event], prev));
       }
       setPendingCommand(false);
+      setCommandError('');
     });
 
     socket.on('valve_event', (event) => {
       if (!event) return;
-      if (event.valve_state || event.valveState) {
-        setValveState(event.valve_state || event.valveState);
+      if (event.valve_state || event.valveState || event.action) {
+        setValveState(event.valve_state || event.valveState || event.action);
       }
       setAuditLogs((prev) => mergeEvents([event], prev));
       setPendingCommand(false);
+      setCommandError('');
     });
 
     return () => {
@@ -293,6 +299,8 @@ export default function App() {
     const nextState = isValveOpen ? 'CLOSED' : 'OPEN';
     if (severity === 'DANGER' && nextState === 'OPEN') return;
 
+    const previousState = valveState;
+    setCommandError('');
     setPendingCommand(true);
     setValveState(nextState);
 
@@ -301,20 +309,38 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          action: nextState,
           valveState: nextState,
           trigger: 'MANUAL_WEB_TOGGLE',
+          notes:
+            nextState === 'CLOSED'
+              ? 'Emergency shutoff triggered from dashboard'
+              : 'Line re-energized from dashboard',
           ppm,
           deviceId,
         }),
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        if (data.valveState) setValveState(data.valveState);
-        if (data.event) {
-          setAuditLogs((prev) => mergeEvents([data.event], prev));
-        }
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        setValveState(previousState);
+        setCommandError(
+          data.error || `Valve command failed (HTTP ${res.status}).`
+        );
+        return;
       }
+
+      const confirmedState =
+        data.valveState || data.state?.valveState || nextState;
+      setValveState(confirmedState);
+
+      if (data.event) {
+        setAuditLogs((prev) => mergeEvents([data.event], prev));
+      }
+    } catch {
+      setValveState(previousState);
+      setCommandError('Unable to reach server to toggle valve.');
     } finally {
       setTimeout(() => setPendingCommand(false), 300);
     }
@@ -653,6 +679,12 @@ export default function App() {
                 </button>
               </div>
 
+              {commandError && (
+                <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                  {commandError}
+                </div>
+              )}
+
               {severity === 'DANGER' && (
                 <div className="mt-4 flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
                   <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
@@ -699,7 +731,10 @@ export default function App() {
                 ) : (
                   auditLogs.map((item, idx) => {
                     const state =
-                      item.valve_state || item.valveState || 'CLOSED';
+                      item.valve_state ||
+                      item.valveState ||
+                      item.action ||
+                      'CLOSED';
                     const isOpenEvent = state === 'OPEN';
                     const isDangerEvent =
                       state === 'DANGER' || state === 'ALARM';
@@ -709,6 +744,7 @@ export default function App() {
                     const message =
                       item.description ||
                       item.message ||
+                      item.notes ||
                       (isOpenEvent
                         ? 'Normally-closed solenoid energized; gas line active.'
                         : 'Solenoid de-energized; gas supply isolated.');
